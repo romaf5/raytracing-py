@@ -172,62 +172,121 @@ def intersect_spheres(
 
 
 @wp.func
-def apply_material(rd: wp.vec3,
-                intersections: Intersection,
-                materials: Materials,
-                result: ApplyMaterialResult,
-                rid: wp.int32, local_state: LocalState):
-  material_idx = intersections.material_idx[rid]
-  material_type = materials.material_type[material_idx]
-
-  if material_type == LAMBERTIAN_MATERIAL_TYPE: # lambertian
+def apply_lambertian_material(
+    intersections: Intersection,
+    materials: Materials,
+    result: ApplyMaterialResult,
+    material_idx: wp.int32,
+    rid: wp.int32,
+    local_state: LocalState
+):
+    """Lambertian (diffuse) material: scatters light in random directions."""
     albedo = materials.albedo[material_idx]
-    normal = intersections.normal[rid] + random_unit_vector(local_state)
-    if wp_min(wp_abs(normal)) < 1e-8:
-      normal = intersections.normal[rid] 
+    scatter_direction = intersections.normal[rid] + random_unit_vector(local_state)
+
+    # Handle degenerate scatter direction (near-zero vector)
+    if wp_min(wp_abs(scatter_direction)) < 1e-8:
+        scatter_direction = intersections.normal[rid]
+
     result.success[rid] = 1
     result.albedo[rid] = albedo
-    result.normal[rid] = normal
+    result.normal[rid] = scatter_direction
     result.center[rid] = intersections.p[rid]
-  elif material_type == METAL_MATERIAL_TYPE: # metal
+
+
+@wp.func
+def apply_metal_material(
+    rd: wp.vec3,
+    intersections: Intersection,
+    materials: Materials,
+    result: ApplyMaterialResult,
+    material_idx: wp.int32,
+    rid: wp.int32,
+    local_state: LocalState
+):
+    """Metal material: reflects light with optional fuzziness."""
     albedo = materials.albedo[material_idx]
     fuzz = materials.fuzz[material_idx]
-    r = reflect(unit(rd), unit(intersections.normal[rid]))
-    rr = r + fuzz * random_in_unit_sphere(local_state)
-    success = wp.dot(r, intersections.normal[rid]) > 0.0
-    if success:
-      result.success[rid] = 1
+
+    reflected = reflect(unit(rd), unit(intersections.normal[rid]))
+    scattered = reflected + fuzz * random_in_unit_sphere(local_state)
+
+    # Ray is absorbed if it scatters below the surface
+    is_valid_scatter = wp.dot(reflected, intersections.normal[rid]) > 0.0
+    if is_valid_scatter:
+        result.success[rid] = 1
     else:
-      result.success[rid] = 0
+        result.success[rid] = 0
 
     result.albedo[rid] = albedo
     result.center[rid] = intersections.p[rid]
-    result.normal[rid] = rr
-  elif material_type == DIELECTRIC_MATERIAL_TYPE: # dielectric
-    refractive_index = materials.refractive_index[material_idx]
-    color = wp.vec3(1.0, 1.0, 1.0)
-    if intersections.front_face[rid] > 0:
-      refraction_ratio = 1.0 / refractive_index
-    else:
-      refraction_ratio = refractive_index
+    result.normal[rid] = scattered
 
-    udir = unit(rd)
-    cos_theta = -wp.dot(udir, intersections.normal[rid])
-    cos_theta = wp.clamp(cos_theta, -1.0, 1.0)
-    sin_theta = wp.sqrt(1.0 - cos_theta*cos_theta)
-    cannot_refract = refraction_ratio * sin_theta > 1.0
-    if cannot_refract or reflectance(cos_theta, refraction_ratio) > next_random(local_state):
-      dir = reflect(udir, intersections.normal[rid])
+
+@wp.func
+def apply_dielectric_material(
+    rd: wp.vec3,
+    intersections: Intersection,
+    materials: Materials,
+    result: ApplyMaterialResult,
+    material_idx: wp.int32,
+    rid: wp.int32,
+    local_state: LocalState
+):
+    """Dielectric (glass) material: refracts or reflects based on angle and Fresnel."""
+    refractive_index = materials.refractive_index[material_idx]
+
+    # Determine refraction ratio based on ray entering or exiting material
+    is_front_face = intersections.front_face[rid] > 0
+    if is_front_face:
+        refraction_ratio = 1.0 / refractive_index
     else:
-      dir = refract(udir, intersections.normal[rid], refraction_ratio)
+        refraction_ratio = refractive_index
+
+    unit_direction = unit(rd)
+    normal = intersections.normal[rid]
+
+    cos_theta = wp.clamp(-wp.dot(unit_direction, normal), -1.0, 1.0)
+    sin_theta = wp.sqrt(1.0 - cos_theta * cos_theta)
+
+    # Check for total internal reflection
+    cannot_refract = refraction_ratio * sin_theta > 1.0
+    should_reflect = cannot_refract or reflectance(cos_theta, refraction_ratio) > next_random(local_state)
+
+    if should_reflect:
+        scatter_direction = reflect(unit_direction, normal)
+    else:
+        scatter_direction = refract(unit_direction, normal, refraction_ratio)
+
     result.success[rid] = 1
-    result.albedo[rid] = color
+    result.albedo[rid] = wp.vec3(1.0, 1.0, 1.0)  # Glass is colorless
     result.center[rid] = intersections.p[rid]
-    result.normal[rid] = dir
-  else:
-    return False
-  
-  return True
+    result.normal[rid] = scatter_direction
+
+
+@wp.func
+def apply_material(
+    rd: wp.vec3,
+    intersections: Intersection,
+    materials: Materials,
+    result: ApplyMaterialResult,
+    rid: wp.int32,
+    local_state: LocalState
+):
+    """Dispatch to the appropriate material handler based on material type."""
+    material_idx = intersections.material_idx[rid]
+    material_type = materials.material_type[material_idx]
+
+    if material_type == LAMBERTIAN_MATERIAL_TYPE:
+        apply_lambertian_material(intersections, materials, result, material_idx, rid, local_state)
+    elif material_type == METAL_MATERIAL_TYPE:
+        apply_metal_material(rd, intersections, materials, result, material_idx, rid, local_state)
+    elif material_type == DIELECTRIC_MATERIAL_TYPE:
+        apply_dielectric_material(rd, intersections, materials, result, material_idx, rid, local_state)
+    else:
+        return False
+
+    return True
 
 @wp.kernel
 def trace_ray(
